@@ -11,7 +11,7 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     // Args
-    const config = args.parseArgs(init.minimal.args, arena, io) catch std.process.exit(1);
+    const config = (args.parseArgs(init.minimal.args, arena, io) catch std.process.exit(1)) orelse return;
 
     var stderr_buf: [1024]u8 = undefined;
     var stderr_w = std.Io.File.stderr().writer(io, &stderr_buf);

@@ -50,9 +50,19 @@ const HELP =
 \\
 ;
 
+pub fn printVersion(io: Io) Io.Writer.Error!void {
+    var stdout_w = Io.File.stdout().writer(io, &.{});
+    try stdout_w.interface.print("{s}\n", .{ VERSION });
+}
+
+pub fn printHelp(io: Io) Io.Writer.Error!void {
+    var stdout_w = Io.File.stdout().writer(io, &.{});
+    try stdout_w.interface.print("{s}\n\n{s}", .{ VERSION, HELP });
+}
+
 const ParseError = error { HadError } || Allocator.Error || Io.Writer.Error;
 
-pub fn parseArgs(args: std.process.Args, arena: Allocator, io: Io) ParseError!Config {
+pub fn parseArgs(args: std.process.Args, arena: Allocator, io: Io) ParseError!?Config {
     var config: Config = .{};
 
     var had_err: bool = false;
@@ -83,6 +93,14 @@ pub fn parseArgs(args: std.process.Args, arena: Allocator, io: Io) ParseError!Co
         } else { // input file names
             try config.input_files.append(arena, arg);
         }
+    }
+
+    if (config.help) {
+        printHelp(io) catch std.process.exit(1);
+        return null;
+    } else if (config.version) {
+        printVersion(io) catch std.process.exit(1);
+        return null;
     }
 
     checkArgs(stderr, config) catch |e| switch (e) {

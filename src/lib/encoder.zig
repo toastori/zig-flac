@@ -437,7 +437,7 @@ fn writeHeader(self: *Encoder, stream_seekable: bool, last_metadata: bool) Write
 }
 /// Write Vendor and Vorbis Comments (BlockType 4)
 fn writeVorbisComment(self: Encoder, last_metadata: bool) Writer.Error!void {
-    const vendor: []const u8 = "toastori FLAC 0.0.0";
+    const vendor: []const u8 = "toastori FLAC 0.0.2";
     // Write VorbisComment Block Header
     try self.writer.writeByte(metadataHeader(.vorbis_comment, last_metadata));
     // vendor len + vendor_len len(4) + tags_len len(4)

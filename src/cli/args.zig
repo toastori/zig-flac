@@ -22,7 +22,7 @@ pub const Config = struct {
     waste_bits          : ?bool         = null,
 };
 
-const VERSION = "toastori flac 0.0.1";
+const VERSION = "toastori flac 0.0.2";
 
 const HELP =
 \\Usage:

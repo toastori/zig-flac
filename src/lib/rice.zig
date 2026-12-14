@@ -105,7 +105,7 @@ pub fn calcParams(
         std.math.maxInt(u4);
 
     const order_max: u4 = @intCast(
-        @min(max_part_order, @ctz(residuals.len), pred_order_limited),
+        @min(ORDER_MAX, max_part_order, @ctz(residuals.len), pred_order_limited),
     );
     const param_max: u5 = @intCast(
         @min(if (bit_depth > 16) PARAM5_MAX else PARAM4_MAX, max_param),

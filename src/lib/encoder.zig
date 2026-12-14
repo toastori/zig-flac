@@ -54,17 +54,17 @@ const Config = struct {
 /// Encoder settings that affect encoding and compression performance
 pub const Compression = struct {
     /// Samples per flac encoded frame (except last frame which might be smaller)
-    block_size          : u16        = 4096,
+    block_size          : u16,
     /// Level of linear prediction used for compression
-    prediction          : Prediction = .fixed,
+    prediction          : Prediction,
     /// Enable stereo decorrelation (ignored for non stereo audio)
-    stereo_decorrelation: bool       = true,
+    stereo_decorrelation: bool,
     /// Enable check and eliminate waste bits
     compute_waste_bits  : bool       = true,
     /// Encoder calculate and write md5 checksum
     do_md5              : bool       = true,
     /// Rice partition order: value [0, 15] ([0, 8] for subset)
-    max_rice_order      : u4         = 8,
+    max_rice_order      : u4,
     /// Rice parameter limit: value [0, 30] ([0, 14] for rice1 only)
     max_rice_param      : u5         = rice.MAX_PARAM,
 
@@ -81,6 +81,12 @@ pub const Compression = struct {
                 else => unreachable,
             };
         }
+    };
+
+    pub const level: [3]Compression = .{
+        .{ .block_size = 1152, .prediction = .fixed, .stereo_decorrelation = false, .max_rice_order = 3  },
+        .{ .block_size = 4096, .prediction = .fixed, .stereo_decorrelation = true,  .max_rice_order = 6  },
+        .{ .block_size = 4096, .prediction = .fixed, .stereo_decorrelation = true,  .max_rice_order = 8  },
     };
 };
 /// Tracking the state of the encoder,
@@ -135,9 +141,10 @@ pub fn init(
     bit_depth        : u16,
     channels         : u16,
     sample_rate      : u32,
-    compression      : Compression
+    compression_level: u8
 ) (FormatError || BlockSizeError) !void {
     try isFormatSupported(bit_depth, channels, sample_rate);
+    const compression = Compression.level[compression_level];
     if (compression.block_size == 0) return error.InvalidBlockSize;
 
     // fields commented out are not initialized here
@@ -204,21 +211,56 @@ pub fn changeFormat(self: *Encoder, format: ChangeFormatOption) (FormatError || 
         self.cfg.sample_rate = @intCast(sample_rate);
     }
 }
+
+pub const ChangeCompressionOption = struct {
+    /// Samples per flac encoded frame (except last frame which might be smaller)
+    block_size          : ?u16                    = null,
+    /// Level of linear prediction used for compression
+    prediction          : ?Compression.Prediction = null,
+    /// Enable stereo decorrelation (ignored for non stereo audio)
+    stereo_decorrelation: ?bool                   = null,
+    /// Enable check and eliminate waste bits
+    compute_waste_bits  : ?bool                   = null,
+    /// Encoder calculate and write md5 checksum
+    do_md5              : ?bool                   = null,
+    /// Rice partition order: value [0, 15] ([0, 8] for subset)
+    max_rice_order      : ?u4                     = null,
+    /// Rice parameter limit: value [0, 30] ([0, 14] for rice1 only)
+    max_rice_param      : ?u5                     = null,
+};
 /// Change encoder's compression setting \
 /// Checks if block_size is non zero, and if reallocation is needed
 ///
 /// expect to call before encodeStart (or after finalized)
-pub fn changeCompression(self: *Encoder, compression: Compression) (BlockSizeError || StateError)!void {
+pub fn changeCompression(self: *Encoder, compression: ChangeCompressionOption) (BlockSizeError || StateError)!void {
     if (self.state == .ok) return StateError.WrongState;
-    if (compression.block_size == 0) return BlockSizeError.InvalidBlockSize;
-
-    if (self.cfg.compression.block_size < compression.block_size) self.state == .unalloc;
-    if (
-        self.cfg.channels == 2 and compression.stereo_decorrelation == true and
-        self.cfg.compression.stereo_decorrelation != compression.stereo_decorrelation
-    ) self.state = .unalloc;
-
-    self.cfg.compression = compression;
+    if (compression.block_size) |block_size| {
+        if (block_size == 0) return BlockSizeError.InvalidBlockSize;
+        if (self.cfg.compression.block_size < block_size) self.state = .unalloc;
+        self.cfg.compression.block_size = block_size;
+    }
+    if (compression.prediction) |prediction| {
+        self.cfg.compression.prediction = prediction;
+    }
+    if (compression.stereo_decorrelation) |stereo_decorrelation| {
+        if (
+            self.cfg.channels == 2 and stereo_decorrelation == true and
+            self.cfg.compression.stereo_decorrelation != stereo_decorrelation
+        ) self.state = .unalloc;
+        self.cfg.compression.stereo_decorrelation = stereo_decorrelation;
+    }
+    if (compression.compute_waste_bits) |compute_waste_bits| {
+        self.cfg.compression.compute_waste_bits = compute_waste_bits;
+    }
+    if (compression.do_md5) |do_md5| {
+        self.cfg.compression.do_md5 = do_md5;
+    }
+    if (compression.max_rice_order) |max_rice_order| {
+        self.cfg.compression.max_rice_order = max_rice_order;
+    }
+    if (compression.max_rice_param) |max_rice_param| {
+        self.cfg.compression.max_rice_param = max_rice_param;
+    }
 }
 
 /// Encoder will reset internal states and counters for flac encoding

@@ -2,26 +2,35 @@ const std = @import("std");
 const builtin = @import("builtin");
 const option = @import("option");
 
-const wav2flac = @import("cli/wav2flac.zig");
+const args = @import("cli/args.zig");
+const encode = @import("cli/encode.zig");
 
 pub fn main(init: std.process.Init) !void {
-    const allocator = init.gpa;
+    const gpa = init.gpa;
+    const arena = init.arena.allocator();
     const io = init.io;
 
     // Args
-    var args = init.minimal.args.iterate();
-    _ = args.next(); // skip exe
+    const config = args.parseArgs(init.minimal.args, arena, io) catch std.process.exit(1);
 
-    const input = args.next();
-    const output = args.next();
-    if (input == null or output == null) {
-        std.log.err("usage: flac in_file.wav out_file.flac", .{});
-        std.process.exit(1);
+    var stderr_buf: [1024]u8 = undefined;
+    var stderr_w = std.Io.File.stderr().writer(io, &stderr_buf);
+    const stderr = &stderr_w.interface;
+    defer stderr.flush() catch std.process.exit(1);
+
+    var diag: []const u8 = "this text should not be printed";
+
+    for (config.input_files.items) |input| {
+        encode.main(gpa, io, input, config, &diag) catch |e| switch(e) {
+            error.InputError, error.OutputError =>
+                try stderr.print("{s}: {s}\n", .{ input, diag }),
+            error.OutputExistError =>
+                try stderr.print("{s}: the output file already exist, try -f/--force to overwrite\n", .{ input }),
+            error.FlacEncoderError =>
+                try stderr.print("{s}: flac encoder reported {s}\n", .{ input, diag }),
+            error.WavDecoderError =>
+                try stderr.print("{s}: wav decoder reported {s}\n", .{ input, diag }),
+            else => |err| try stderr.print("{s}: {s}", .{ input, @errorName(err) }),
+        };
     }
-
-    try encodeFile(allocator, io, input.?, output.?);
-}
-
-fn encodeFile(gpa: std.mem.Allocator, io: std.Io, input: []const u8, output: []const u8) !void {
-    try wav2flac.main(gpa, io, input, output);
 }

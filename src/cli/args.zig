@@ -186,7 +186,7 @@ fn shortArgs(err_writer: *Io.Writer, config: *Config, token: []const u8, arg_ite
             '1' =>   config.comp_level            = 1,
             '2' =>   config.comp_level            = 2,
             'l' => { config.pred_order_max        = try shortCheckInt(u8, err_writer, token[i..], arg_iter, 32, 0)      ; break; },
-            'b' => { config.blocksize             = try shortCheckInt(u8, err_writer, token[i..], arg_iter, 65535, 16)  ; break; },
+            'b' => { config.blocksize             = try shortCheckInt(u16, err_writer, token[i..], arg_iter, 65535, 16)  ; break; },
             'm',
             'M' => config.mid_side              = true,
             'r' => { config.rice_part_order_max   = try shortCheckInt(u4, err_writer, token[i..], arg_iter, 15, 0)      ; break; },

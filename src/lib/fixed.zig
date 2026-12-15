@@ -186,7 +186,7 @@ fn calcResiduals_vector(
         const s3: V = samples.ptr[idx - OFFSET[order - 1][2]..][0..vlanes].*;
         const s4: V = samples.ptr[idx - OFFSET[order - 1][3]..][0..vlanes].*;
 
-        const result: @Vector(vlanes, i32) = @intCast(s0 -% s1*%c1 +% s2*%c2 -% s3*%c3 +% s4*%c4);
+        const result: @Vector(vlanes, i32) = @truncate(s0 -% s1*%c1 +% s2*%c2 -% s3*%c3 +% s4*%c4);
         dest.ptr[idx..][0..vlanes].* = result;
     }
 }

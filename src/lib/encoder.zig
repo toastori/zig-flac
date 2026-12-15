@@ -791,11 +791,7 @@ fn chooseSubframeEncoding(
             fixed.bestOrder(sv, true, samples) orelse return .{ bit_size, subframe_type };
 
         // Prepare residuals
-        if (bps < 28 and sv == .normal) {
-            fixed.calcResiduals(sv, false, samples, residuals_dst, best_fixed_order);
-        } else {
-            fixed.calcResiduals(sv, true, samples, residuals_dst, best_fixed_order);
-        }
+        fixed.calcResiduals(sv, samples, residuals_dst, best_fixed_order);
 
         const fixed_size, const rice_config = rice.calcParams(
             residuals_dst,
@@ -829,63 +825,51 @@ fn chooseSubframeEncoding(
 /// Allocate one time allocated buffers used internally conditionally
 fn allocFrameCtx(self: *Encoder) Allocator.Error!void {
     _ = self.arena.reset(.free_all);
-    const ally = self.arena.allocator();
+    const arena = self.arena.allocator();
     errdefer _ = self.arena.reset(.free_all);
 
-    // constants
-    const guard_len32 = @max(simd.LEN32, 4);
-    const guard_len64 = @max(simd.LEN64, 4);
-        // currently have no difference due to no lpc support yet
-    const guard_front32 = @max(simd.LEN32, 4);
-        // currently have no difference due to no lpc support yet
-    const guard_front64 = @max(simd.LEN64, 4);
     // increase block_size to the multiple of vector length
     const block_len32 = @divCeil(self.cfg.compression.block_size, simd.LEN32) * simd.LEN32;
     const block_len64 = @divCeil(self.cfg.compression.block_size, simd.LEN64) * simd.LEN64;
-    const buf_count32 =
-        if (self.cfg.compression.stereo_decorrelation == true and self.cfg.channels == 2)
-            @max(self.cfg.channels, 4)
-        else
-            self.cfg.channels;
+    const buf_count32 = switch (self.cfg.compression.stereo_decorrelation and self.cfg.channels == 2) {
+        true => @max(self.cfg.channels, 4),
+        else => self.cfg.channels,
+    };
+
 
     for (&self.frame_ctx) |*ctx| {
         // frame writer buffer (allocate large enough so no checks during encoding)
-        ctx.fwriter_buf = try ally.alloc(u64, @divCeil(maxFrameBytes(
+        ctx.fwriter_buf = try arena.alloc(u64, @divCeil(maxFrameBytes(
             self.cfg.bit_depth,
             self.cfg.channels,
             self.cfg.compression.block_size,
             self.cfg.compression.stereo_decorrelation,
         ), 8));
 
-        ctx.rice_sum_buf = try ally.create(@TypeOf(ctx.rice_sum_buf.*));
-        ctx.rice_max_buf = try ally.create(@TypeOf(ctx.rice_max_buf.*));
+        ctx.rice_sum_buf = try arena.create(@TypeOf(ctx.rice_sum_buf.*));
+        ctx.rice_max_buf = try arena.create(@TypeOf(ctx.rice_max_buf.*));
         ctx.rice_params =
-            (try ally.alloc(@typeInfo(@TypeOf(ctx.rice_params)).pointer.child, buf_count32)).ptr;
+            (try arena.alloc(@typeInfo(@TypeOf(ctx.rice_params)).pointer.child, buf_count32)).ptr;
 
         // 32 bits raw samples buffers
-        // [GUARD_FRONT] [[CH]...[CH]] [GUARD]
-        const sample_buf_len = guard_front32 + block_len32 * buf_count32 + guard_len32;
-        const sample_buf = try ally.alignedAlloc(i32, simd.ALIGNMENT32, sample_buf_len);
+        const sample_buf_len = block_len32 * buf_count32;
+        const sample_buf = try arena.alignedAlloc(i32, simd.ALIGNMENT32, sample_buf_len);
         for (0..buf_count32) |i| {
-            ctx.samples[i] = @alignCast(sample_buf[block_len32 * i + guard_front32 ..].ptr);
+            ctx.samples[i] = @alignCast(sample_buf[block_len32 * i..].ptr);
         }
 
         // 32 bits residuals buffers
-        // [GUARD_FRONT] [[CH][GUARD]..[CH][GUARD]]
-        const res_buf_len = guard_front32 + (block_len32 + guard_len32) * buf_count32;
-        const res_buf = try ally.alignedAlloc(i32, simd.ALIGNMENT32, res_buf_len);
+        const res_buf_len = block_len32 * buf_count32;
+        const res_buf = try arena.alignedAlloc(i32, simd.ALIGNMENT32, res_buf_len);
         for (0..buf_count32) |i| {
-            ctx.residuals[i] =
-                @alignCast(res_buf[guard_front32 + (block_len32 + guard_len32) * i ..].ptr);
+            ctx.residuals[i] = @alignCast(res_buf[block_len32 * i ..].ptr);
         }
 
         // 64 bits side samples buffer
         if (self.cfg.bit_depth == 32) {
             if (self.cfg.compression.stereo_decorrelation == true and self.cfg.channels != 1) {
-                // [GUARD_FRONT] [CH] [GUARD]
-                const wsample_buf_len = guard_front64 + block_len64 + guard_len64;
-                const wsample_buf = try ally.alignedAlloc(i64, simd.ALIGNMENT64, wsample_buf_len);
-                ctx.samples64 = @alignCast(wsample_buf[guard_front64..].ptr);
+                const wsample_buf_len = block_len64;
+                ctx.samples64 = (try arena.alignedAlloc(i64, simd.ALIGNMENT64, wsample_buf_len)).ptr;
             }
         }
     }
@@ -900,7 +884,7 @@ fn maxFrameBytes(bit_depth: u6, channels: u4, block_size: u16, stereo_decorrelat
     // data (estimate verbatim as max, plus 1 more channel as free space)
     const bps: usize = if (channels == 2 and stereo_decorrelation) bit_depth + 1 else bit_depth;
     const byte_per_sample: usize = @divCeil(bps, 8);
-    const data_estimate = @as(usize, block_size) * byte_per_sample * (channels + 1);
+    const data_estimate = (@as(usize, block_size) * byte_per_sample + (32768/8)) * (channels);
     // footer (crc16)
     const footer = 2;
     return header_max + subframe_header_max * channels + data_estimate + footer;

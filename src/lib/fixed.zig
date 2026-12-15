@@ -9,72 +9,6 @@ const SampleVariant = flac_type.SampleVariant;
 
 pub const MAX_ORDER = 4;
 
-const COEFF_SCALAR: [5][4]i32 = .{
-    .{ 0, 0, 0, 0 }, // 0th order
-    .{ 1, 0, 0, 0 }, // 1st order
-    .{ -1, 2, 0, 0 }, // 2nd order
-    .{ 1, -3, 3, 0 }, // 3rd order
-    .{ -1, 4, -6, 4 }, // 4th order
-};
-
-const COEFF_VECTOR: [4]@Vector(4, i64) = .{
-    .{ 1, 2, 3, 4 }, // n - 1 coeffss
-    .{ 0, -1, -3, -6 }, // n - 2 coeff
-    .{ 0, 0, 1, 4 }, // n - 3 coeff
-    .{ 0, 0, 0, -1 }, // n - 4 coeff
-    // 1  2  3  4  order
-};
-
-// -- Functions --
-
-pub fn calcResiduals(
-    comptime sv: SampleVariant,
-    comptime wide_accumulator: bool,
-    samples: []const align(simd.VEC_ALIGN_OF(sv.T())) sv.T(),
-    dest: []align(simd.VEC_ALIGN32) i32,
-    order: usize,
-) void {
-    if (sv == .wide and !wide_accumulator) @compileError("non wide accumulator shouldn't compile.");
-    std.debug.assert(samples.len == dest.len);
-
-    const Vec = if (wide_accumulator) simd.VecI64 else simd.VecI32;
-    const V_LEN = if (wide_accumulator) simd.LEN64 else simd.LEN32;
-
-    const offset_samples: [*]const sv.T() =
-        @ptrFromInt(@intFromPtr(samples.ptr) - order * @sizeOf(sv.T()));
-
-    if (order == 0) {
-        if (sv == .normal) {
-            @memcpy(dest, samples);
-        } else {
-            for (dest, samples) |*d, s| d.* = @intCast(s);
-        }
-        return;
-    }
-
-    const coeff: [4]Vec = .{
-        @splat(COEFF_SCALAR[order][0]),
-        @splat(COEFF_SCALAR[order][1]),
-        @splat(COEFF_SCALAR[order][2]),
-        @splat(COEFF_SCALAR[order][3]),
-    };
-
-    var i: usize = 0;
-    while (i < samples.len) : (i += V_LEN) {
-        const result =
-            calcResidualVec(sv, wide_accumulator, samples, offset_samples, i, coeff);
-
-        if (!wide_accumulator) {
-            dest[i..].ptr[0..V_LEN].* = result;
-        } else {
-            const result_32: simd.VecI32 = @bitCast(result);
-            const di_result: [2][V_LEN]i32 = @bitCast(std.simd.deinterlace(2, result_32));
-            const di_target = if (comptime builtin.cpu.arch.endian() == .little) 0 else 1;
-            dest[i..].ptr[0..V_LEN].* = di_result[di_target];
-        }
-    }
-}
-
 /// Check if the residual is in range
 inline fn inRange(num: u64) bool {
     return num <= std.math.maxInt(i32);
@@ -166,36 +100,93 @@ pub fn bestOrder(
     return if (!wide_accumulator or total_error[best_order] != INVALID_ORDER) best_order else null;
 }
 
-inline fn calcResidualVec(
+pub fn calcResiduals(
     comptime sv: SampleVariant,
-    comptime wide_accumulator: bool,
-    samples: []const align(simd.VEC_ALIGN_OF(sv.T())) sv.T(),
-    offset_samples: [*]const sv.T(),
-    idx: usize,
-    coeff: [4] if (wide_accumulator) simd.VecI64 else simd.VecI32,
-) if (wide_accumulator) simd.VecI64 else simd.VecI32 {
-    const Vec = if (wide_accumulator) simd.VecI64 else simd.VecI32;
+    noalias samples: []const align(simd.VEC_ALIGN_OF(sv.T())) sv.T(),
+    noalias dest: []align(simd.VEC_ALIGN32) i32,
+    order: usize,
+) void {
+    std.debug.assert(order <= MAX_ORDER);
 
-    const V_LEN = if (Vec == simd.VecI32) simd.LEN32 else simd.LEN64;
-    const VecSampT = @Vector(V_LEN, sv.T());
+    const calcResidualsFn = switch (comptime simd.do_simd) {
+        true => calcResiduals_vector,
+        else => calcResiduals_scalar,
+    };
 
-    var curr_samples: Vec = undefined;
-    var prev_samples: [4]Vec = @splat(@splat(0));
-    var mul_samples: [4]Vec = undefined;
-    var sums_temps: [2]Vec = undefined;
-    var prediction: Vec = undefined;
+    return calcResidualsFn(sv, samples, dest, order);
+}
 
-    // load previous samples
-    for (&prev_samples, idx..) |*p, start|
-        p.* = @as(VecSampT, offset_samples[start..][0..V_LEN].*);
-    // load samples
-    curr_samples = @as(VecSampT, samples.ptr[idx..][0..V_LEN].*);
-    // multiply prev samples by coefficient
-    for (&mul_samples, prev_samples, coeff) |*m, p, c| m.* = p *% c;
-    // sum up to prediction
-    sums_temps[0] = mul_samples[0] +% mul_samples[1];
-    sums_temps[1] = mul_samples[2] +% mul_samples[3];
-    prediction = sums_temps[0] +% sums_temps[1];
-    //result
-    return curr_samples -% prediction;
+fn calcResiduals_scalar(
+    comptime sv: SampleVariant,
+    noalias samples: []const align(simd.VEC_ALIGN_OF(sv.T())) sv.T(),
+    noalias dest: []align(simd.VEC_ALIGN32) i32,
+    order: usize,
+) void {
+    switch (order) {
+        0 => switch (sv) {
+            .wide => for (samples, dest) |s, *d| { d.* = @intCast(s); },
+            .normal => @memcpy(dest, samples),
+        },
+        1 => for (samples[1..], dest[1..], 1..) |s, *d, i| {
+            d.* = @intCast(s -% samples[i-1]);
+        },
+        2 => for (samples[2..], dest[2..], 2..) |s, *d, i| {
+            d.* = @intCast(s -% samples[i-1]*%2 +% samples[i-2]);
+        },
+        3 => for (samples[3..], dest[3..], 3..) |s, *d, i| {
+            d.* = @intCast(s -% samples[i-1]*%3 +% samples[i-2]*%3 -% samples[i-3]);
+        },
+        4 => for (samples[4..], dest[4..], 4..) |s, *d, i| {
+            d.* = @intCast(s -% samples[i-1]*%4 +% samples[i-2]*%6 -% samples[i-3]*%4 +% samples[i-4]);
+        },
+        else => unreachable,
+    }
+}
+
+fn calcResiduals_vector(
+    comptime sv: SampleVariant,
+    noalias samples: []const align(simd.VEC_ALIGN_OF(sv.T())) sv.T(),
+    noalias dest: []align(simd.VEC_ALIGN32) i32,
+    order: usize,
+) void {
+    if (order == 0) return calcResiduals_scalar(sv, samples, dest, 0);
+
+    const T = sv.T();
+    const vlanes = std.simd.suggestVectorLength(T) orelse 1;
+    const V = @Vector(vlanes, T);
+
+    const COEFF: [4][4]i32 = .{
+        .{ 1, 0, 0, 0 }, // 1
+        .{ 2, 1, 0, 0 }, // 2
+        .{ 3, 3, 1, 0 }, // 3
+        .{ 4, 6, 4, 1 }, // 4
+        // -  +  -  +
+    };
+
+    const OFFSET: [4][4]usize = .{
+        .{ 1, 0, 0, 0 },
+        .{ 1, 2, 0, 0 },
+        .{ 1, 2, 3, 0 },
+        .{ 1, 2, 3, 4 },
+    };
+
+    const c1: V = @splat(COEFF[order - 1][0]);
+    const c2: V = @splat(COEFF[order - 1][1]);
+    const c3: V = @splat(COEFF[order - 1][2]);
+    const c4: V = @splat(COEFF[order - 1][3]);
+
+    // parts that cannot be aligned
+    calcResiduals_scalar(sv, samples[0..vlanes], dest[0..vlanes], order);
+
+    var idx: usize = vlanes;
+    while (idx < samples.len) : (idx += vlanes) {
+        const s0: V = samples.ptr[idx..][0..vlanes].*;
+        const s1: V = samples.ptr[idx - OFFSET[order - 1][0]..][0..vlanes].*;
+        const s2: V = samples.ptr[idx - OFFSET[order - 1][1]..][0..vlanes].*;
+        const s3: V = samples.ptr[idx - OFFSET[order - 1][2]..][0..vlanes].*;
+        const s4: V = samples.ptr[idx - OFFSET[order - 1][3]..][0..vlanes].*;
+
+        const result: @Vector(vlanes, i32) = @intCast(s0 -% s1*%c1 +% s2*%c2 -% s3*%c3 +% s4*%c4);
+        dest.ptr[idx..][0..vlanes].* = result;
+    }
 }

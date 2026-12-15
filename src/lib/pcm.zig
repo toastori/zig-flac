@@ -13,7 +13,7 @@ pub fn samplesFromInterleaveRaw(
     channels: u16,
     samples_cnt: u16,
 ) void {
-    std.debug.assert(src_raw.len == samples_cnt * bytes_per_sample * channels);
+    std.debug.assert(src_raw.len == @as(usize, samples_cnt) * bytes_per_sample * channels);
 
     bytesToSample(src_raw, dst, dst_start, bitdepth, channels);
 

@@ -321,7 +321,7 @@ pub fn processWav(
     var samples_left: usize = @divExact(buffer.len, (bytes_per_sample * self.cfg.channels));
     var buffer_start: usize = 0;
     while (samples_left != 0) {
-        const samples_take = @min(samples_left, self.cfg.compression.block_size - self.samples_filled);
+        const samples_take: usize = @min(samples_left, self.cfg.compression.block_size - self.samples_filled);
         // Fill samples
         pcm.samplesFromInterleaveRaw(
             buffer[buffer_start..][0..samples_take * bytes_per_sample * self.cfg.channels],
@@ -330,7 +330,7 @@ pub fn processWav(
             bytes_per_sample,
             self.cfg.bit_depth,
             self.cfg.channels,
-            samples_take
+            @intCast(samples_take),
         );
         // Samples are filled, start encoding frame
         if (self.cfg.compression.block_size == samples_take + self.samples_filled) {
@@ -349,7 +349,7 @@ pub fn processWav(
             self.frame_counter += 1;
             self.samples_filled = 0;
         } else {
-            self.samples_filled += samples_take;
+            self.samples_filled += @intCast(samples_take);
         }
 
         samples_left -= samples_take;
@@ -829,8 +829,8 @@ fn allocFrameCtx(self: *Encoder) Allocator.Error!void {
     errdefer _ = self.arena.reset(.free_all);
 
     // increase block_size to the multiple of vector length
-    const block_len32 = @divCeil(self.cfg.compression.block_size, simd.LEN32) * simd.LEN32;
-    const block_len64 = @divCeil(self.cfg.compression.block_size, simd.LEN64) * simd.LEN64;
+    const block_len32 = @as(usize, @divCeil(self.cfg.compression.block_size, simd.LEN32)) * simd.LEN32;
+    const block_len64 = @as(usize, @divCeil(self.cfg.compression.block_size, simd.LEN64)) * simd.LEN64;
     const buf_count32 = switch (self.cfg.compression.stereo_decorrelation and self.cfg.channels == 2) {
         true => @max(self.cfg.channels, 4),
         else => self.cfg.channels,

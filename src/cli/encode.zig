@@ -86,7 +86,7 @@ fn encode(
     flac_enc: *flac.Encoder,
     format: wav.Format,
 ) !void {
-    const READ_COUNT: usize = 65535;
+    const READ_COUNT: usize = flac_enc.cfg.compression.block_size;
 
     const bytes_per_sample = format.bytes_per_sample;
     const channels = format.channels;

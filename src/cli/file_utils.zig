@@ -29,7 +29,7 @@ pub fn open(io: Io, input_subpath: []const u8, config: args.Config, diag: *[]con
     const input_name_no_ext = input_basename[0..input_basename.len - input_ext_len];
 
     result.in =
-        if (std.mem.eql(u8, input_subpath, "--")) File.stdin()
+        if (input_subpath.len == 0) File.stdin()
         else cwd.openFile(io, input_subpath, .{}) catch |e| {
             diag.* = @errorName(e);
             return OpenError.InputError;

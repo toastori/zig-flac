@@ -14,7 +14,10 @@ pub const MainError = error { FlacEncoderError, WavDecoderError } ||
     Allocator.Error ||
     Reader.Error ||
     Writer.Error;
-pub fn main(gpa: Allocator, io: Io, input_subpath: []const u8, config: args.Config, diag: *[]const u8) MainError!void {
+pub fn main(
+    gpa: Allocator, io: Io, flac_enc: *flac.Encoder,
+    input_subpath: []const u8, config: args.Config, diag: *[]const u8
+) MainError!void {
     var reader_buf: [1024]u8 = undefined;
     var writer_buf: [1024]u8 = undefined;
 
@@ -34,43 +37,26 @@ pub fn main(gpa: Allocator, io: Io, input_subpath: []const u8, config: args.Conf
         diag.* = @errorName(e);
         return MainError.FlacEncoderError;
     };
-
-    var flac_enc: flac.Encoder = undefined;
-    flac_enc.init(gpa, format.bit_depth, format.channels, format.sample_rate, config.comp_level) catch |e| {
-        diag.* = @errorName(e);
-        return MainError.FlacEncoderError;
-    };
-    defer flac_enc.deinit();
-
-    flac_enc.changeCompression(.{
-        .block_size = config.blocksize,
-        .prediction = if (config.pred_order_max) |pred| @fromBackingInt(pred) else null,
-        .stereo_decorrelation = config.mid_side,
-        .compute_waste_bits = config.waste_bits,
-        .max_rice_order = config.rice_part_order_max,
-        .max_rice_param = config.rice_parm_order_max,
-    }) catch |e| switch (e) {
-        error.WrongState => @panic("wrong encoder state at encodeStart()"),
-        error.InvalidBlockSize => |err| {
-            diag.* = @errorName(err);
-            return MainError.FlacEncoderError;
-        },
-    };
+    flac_enc.setFormat(.{
+        .bit_depth   = @intCast(format.bit_depth),
+        .channels    = @intCast(format.channels),
+        .sample_rate = @intCast(format.sample_rate),
+    }) catch unreachable;
 
     flac_enc.encodeStart(writer, &seekFn, &writer_out) catch |e| return switch (e) {
         error.WrongState => @panic("wrong encoder state at encodeStart()"),
         else => |err| err,
     };
-    encode(gpa, reader, &flac_enc, format) catch |e| return switch (e) {
+    encode(gpa, reader, flac_enc, format) catch |e| return switch (e) {
+        error.WrongState => @panic("wrong encoder state at processWav()"),
         error.InvalidBuffer => |err| {
             diag.* = @errorName(err);
-
+            return MainError.InputError;
         },
         Reader.Error.EndOfStream => {
             diag.* = @errorName(wav.CodecError.IncompleteStream);
             return MainError.WavDecoderError;
         },
-        error.WrongState => @panic("wrong encoder state at processWav()"),
         else => |err| err,
     };
     flac_enc.encodeFinish() catch |e| return switch (e) {
@@ -86,7 +72,7 @@ fn encode(
     flac_enc: *flac.Encoder,
     format: wav.Format,
 ) !void {
-    const READ_COUNT: usize = flac_enc.cfg.compression.block_size;
+    const READ_COUNT: usize = flac_enc.cfg.block_size;
 
     const bytes_per_sample = format.bytes_per_sample;
     const channels = format.channels;

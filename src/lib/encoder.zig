@@ -16,61 +16,59 @@ const Encoder = @This();
 
 // -- struct Encoder
 
-cfg: Config,
+fmt:        Format,
+cfg:        Config,
+alloc_stat: AllocStatus,
 /// callback to seek file / change write pointer position,
 /// callee handles buffer flush
-seek_callback: ?SeekFn,
-callback_ctx : ?*anyopaque,
+seek_callback: ?SeekFn     = null,
+callback_ctx : ?*anyopaque = null,
 
 // Internal states
-state : State,
-arena : ArenaAllocator,
-md5   : Md5,
+state:  State,
+arena:  ArenaAllocator,
+md5:    Md5,
 writer: *Writer,
 
-frame_counter  : u36,
-samples_filled : u16,
+frame_counter:   u36,
+samples_filled:  u16,
 samples_written: u64,
-frame_size_max : u24,
-frame_size_min : u24,
+frame_size_max:  u24,
+frame_size_min:  u24,
 
 frame_ctx: [1]FrameCtx,
 
-const Config = struct {
-    bit_depth  : u6,
+const AllocStatus = struct {
+    has_wide:   bool = false,
+    block_size: u16  = 0,
+    channels:   u4   = 0,
+};
+/// Audio format of the encoding stream
+const Format = struct {
+    bit_depth:   u6,
     sample_rate: u20,
-    channels   : u4,
-    compression: Compression,
-
-    pub fn default(channels: u4, bit_depth: u6, sample_rate: u20) Config {
-        return .{
-            .bit_depth   = bit_depth,
-            .channels    = channels,
-            .sample_rate = sample_rate,
-            .compression = .{},
-        };
-    }
+    channels:    u4,
 };
 /// Encoder settings that affect encoding and compression performance
-pub const Compression = struct {
+const Config = struct {
     /// Samples per flac encoded frame (except last frame which might be smaller)
-    block_size          : u16,
+    block_size:           u16,
     /// Level of linear prediction used for compression
-    prediction          : Prediction,
+    prediction:           Prediction,
     /// Enable stereo decorrelation (ignored for non stereo audio)
     stereo_decorrelation: bool,
     /// Enable check and eliminate waste bits
-    compute_waste_bits  : bool       = true,
+    compute_waste_bits:   bool       = true,
     /// Encoder calculate and write md5 checksum
-    do_md5              : bool       = true,
+    do_md5:               bool       = true,
     /// Rice partition order: value [0, 15] ([0, 8] for subset)
-    max_rice_order      : u4,
+    max_rice_order:       u4,
     /// Rice parameter limit: value [0, 30] ([0, 14] for rice1 only)
-    max_rice_param      : u5         = rice.MAX_PARAM,
+    max_rice_param:       u5         = rice.MAX_PARAM,
 
     pub const Prediction = enum(u8) {
         fixed = 0,
-        none = 0xFF,
+        none  = 0xFF,
         _,
 
         /// - Lax within range [1, 32]
@@ -83,7 +81,7 @@ pub const Compression = struct {
         }
     };
 
-    pub const level: [3]Compression = .{
+    pub const level: [3]Config = .{
         .{ .block_size = 1152, .prediction = .fixed, .stereo_decorrelation = false, .max_rice_order = 3  },
         .{ .block_size = 4096, .prediction = .fixed, .stereo_decorrelation = true,  .max_rice_order = 6  },
         .{ .block_size = 4096, .prediction = .fixed, .stereo_decorrelation = true,  .max_rice_order = 8  },
@@ -91,24 +89,26 @@ pub const Compression = struct {
 };
 /// Tracking the state of the encoder,
 /// use for state checking and hinting reallocation
-const State = enum(u8) { ok, unalloc, uninit };
+const State = packed struct {
+    init:    bool = false,
+};
 // For seek_callback
 pub const SeekResult  = enum(u8) { ok, err, unsupported };
 pub const SeekFn  = *const fn (enc: *Encoder, abs_byte_offset: u64,  ctx: *anyopaque) SeekResult;
 /// struct to hold one time allocation buffers needed for encoding a frame
 const FrameCtx = struct {
     // One time allocation
-    fwriter_buf: []u64 = undefined,
+    fwriter_buf:  []u64                                                   = undefined,
     /// Raw samples. channel 1~8, or stereo [left right mid side(32bits)]
-    samples: [8][*]align(simd.VEC_ALIGN32) i32 = undefined,
+    samples:      [8][*]align(simd.VEC_ALIGN32) i32                       = undefined,
     /// Wide raw value samples for 32-bits stereo's side channel
-    samples64: [*]align(simd.VEC_ALIGN64) i64 = undefined, // Conditional
+    samples64:    [*]align(simd.VEC_ALIGN64) i64                          = undefined,
     /// Residuals. channel 1~8, or stereo: [left right mid side]
-    residuals: [8][*]align(simd.VEC_ALIGN32) i32 = undefined,
+    residuals:    [8][*]align(simd.VEC_ALIGN32) i32                       = undefined,
     // Rice calculation
-    rice_sum_buf: *[rice.ORDER_MAX + 1][rice.PART_MAX]u64 = undefined,
-    rice_max_buf: *[rice.ORDER_MAX + 1][rice.PART_MAX]u64 = undefined,
-    rice_params: [*][rice.ORDER_MAX + 1][rice.PART_MAX]rice.Config.Param = undefined,
+    rice_sum_buf: *[rice.ORDER_MAX + 1][rice.PART_MAX]u64                 = undefined,
+    rice_max_buf: *[rice.ORDER_MAX + 1][rice.PART_MAX]u64                 = undefined,
+    rice_params:  [*][rice.ORDER_MAX + 1][rice.PART_MAX]rice.Config.Param = undefined,
 };
 
 pub const StateError = error { WrongState };
@@ -117,8 +117,8 @@ pub const BlockSizeError = error { InvalidBlockSize };
 
 /// Check encoder's support for the audio format
 pub fn isFormatSupported(bit_depth: u16, channels: u16, sample_rate: u32) FormatError!void {
-    if (!isBitDepthSupported(bit_depth)) return FormatError.UnsupportedBitDepth;
-    if (!isChannelSupported(channels)) return FormatError.UnsupportedChannels;
+    if (!isBitDepthSupported(bit_depth))     return FormatError.UnsupportedBitDepth;
+    if (!isChannelSupported(channels))       return FormatError.UnsupportedChannels;
     if (!isSampleRateSupported(sample_rate)) return FormatError.UnsupportedSampleRate;
 }
 /// Check encoder's support for the audio bit_depth
@@ -135,161 +135,153 @@ pub fn isSampleRateSupported(sample_rate: u32) bool {
 }
 
 /// Apply basic initial settings to an Encoder
-pub fn init(
-    undefined_encoder: *Encoder,
-    gpa              : Allocator,
-    bit_depth        : u16,
-    channels         : u16,
-    sample_rate      : u32,
-    compression_level: u8
-) (FormatError || BlockSizeError) !void {
-    try isFormatSupported(bit_depth, channels, sample_rate);
-    const compression = Compression.level[compression_level];
-    if (compression.block_size == 0) return error.InvalidBlockSize;
+pub fn init(gpa: Allocator, compression_level: u8) Encoder {
+    return .{
+        // place holder values
+        .fmt        = .{ .bit_depth = 16, .channels = 2, .sample_rate = 44100 },
+        .cfg        = Config.level[compression_level],
+        .alloc_stat = .{},
 
-    // fields commented out are not initialized here
-    undefined_encoder.* = .{
         .seek_callback = null,
-        .callback_ctx = null,
+        .callback_ctx  = null,
 
         .arena  = .init(gpa),
-        .md5    = undefined,
+        .md5    = .init(.{}),
         .writer = undefined,
 
-        .state           = .unalloc,
-        .frame_counter   = undefined,
-        .samples_filled  = undefined,
-        .samples_written = undefined,
-        .frame_size_max  = undefined,
-        .frame_size_min  = undefined,
+        .state           = .{},
+        .frame_counter   = 0,
+        .samples_filled  = 0,
+        .samples_written = 0,
+        .frame_size_max  = 0,
+        .frame_size_min  = std.math.maxInt(u24),
 
         .frame_ctx       = undefined,
-
-        .cfg = .{
-            .bit_depth   = @intCast(bit_depth),
-            .channels    = @intCast(channels),
-            .sample_rate = @intCast(sample_rate),
-            .compression = compression,
-        },
     };
 }
 
 /// Destroy any allocation, if any
 pub fn deinit(self: *Encoder) void {
-    std.debug.assert(self.state == .unalloc or self.state == .uninit);
-    self.state = .unalloc;
+    self.state = .{};
+    self.alloc_stat = .{};
     self.arena.deinit();
 }
 
-pub const ChangeFormatOption = struct {
+pub const SetFormatOption = struct {
     /// Leave this field null if not changing it
-    bit_depth: ?u16 = null,
+    bit_depth:   ?u6  = null,
     /// Leave this field null if not changing it
-    channels: ?u16 = null,
+    channels:    ?u4  = null,
     /// Leave this field null if not changing it
-    sample_rate: ?u32 = null,
+    sample_rate: ?u20 = null,
 };
 /// Change encoder's accepting audio format \
 /// Checks if format is supported by FLAC, and if reallocation is needed
 ///
-/// expect to call before encodeStart (or after finalized)
-pub fn changeFormat(self: *Encoder, format: ChangeFormatOption) (FormatError || StateError)!void {
-    if (self.state == .ok) return StateError.WrongState;
+/// expect to call before encodeStart (or after encodeFinish)
+pub fn setFormat(self: *Encoder, format: SetFormatOption) (FormatError || StateError)!void {
+    if (self.state.init != false) return StateError.WrongState;
 
     if (format.bit_depth) |bit_depth| {
-        if (!isBitDepthSupported(bit_depth)) return FormatError.UnsupportedBitRate;
-        if (self.cfg.bit_depth != 32 and bit_depth == 32) self.state = .unalloc;
-        self.bit_depth = bit_depth;
+        if (!isBitDepthSupported(bit_depth))     return FormatError.UnsupportedBitDepth;
+        self.fmt.bit_depth = bit_depth;
     }
     if (format.channels) |channels| {
-        if (!isChannelSupported(channels)) return FormatError.UnsupportedChannels;
-        if (self.cfg.channels != channels) self.state = .unalloc;
-        self.cfg.channels = @intCast(channels);
+        if (!isChannelSupported(channels))       return FormatError.UnsupportedChannels;
+        self.fmt.channels = @intCast(channels);
     }
     if (format.sample_rate) |sample_rate| {
         if (!isSampleRateSupported(sample_rate)) return FormatError.UnsupportedSampleRate;
-        self.cfg.sample_rate = @intCast(sample_rate);
+        self.fmt.sample_rate = @intCast(sample_rate);
     }
 }
 
-pub const ChangeCompressionOption = struct {
+pub const SetConfigOption = struct {
     /// Samples per flac encoded frame (except last frame which might be smaller)
-    block_size          : ?u16                    = null,
+    block_size:           ?u16               = null,
     /// Level of linear prediction used for compression
-    prediction          : ?Compression.Prediction = null,
+    prediction:           ?Config.Prediction = null,
     /// Enable stereo decorrelation (ignored for non stereo audio)
-    stereo_decorrelation: ?bool                   = null,
+    stereo_decorrelation: ?bool              = null,
     /// Enable check and eliminate waste bits
-    compute_waste_bits  : ?bool                   = null,
+    compute_waste_bits:   ?bool              = null,
     /// Encoder calculate and write md5 checksum
-    do_md5              : ?bool                   = null,
+    do_md5:               ?bool              = null,
     /// Rice partition order: value [0, 15] ([0, 8] for subset)
-    max_rice_order      : ?u4                     = null,
+    max_rice_order:       ?u4                = null,
     /// Rice parameter limit: value [0, 30] ([0, 14] for rice1 only)
-    max_rice_param      : ?u5                     = null,
+    max_rice_param:       ?u5                = null,
 };
 /// Change encoder's compression setting \
 /// Checks if block_size is non zero, and if reallocation is needed
 ///
-/// expect to call before encodeStart (or after finalized)
-pub fn changeCompression(self: *Encoder, compression: ChangeCompressionOption) (BlockSizeError || StateError)!void {
-    if (self.state == .ok) return StateError.WrongState;
-    if (compression.block_size) |block_size| {
+/// expect to call before encodeStart (or after encodeFinish)
+pub fn setConfig(self: *Encoder, config: SetConfigOption) (BlockSizeError || StateError)!void {
+    if (self.state.init != false) return StateError.WrongState;
+    if (config.block_size) |block_size| {
         if (block_size == 0) return BlockSizeError.InvalidBlockSize;
-        if (self.cfg.compression.block_size < block_size) self.state = .unalloc;
-        self.cfg.compression.block_size = block_size;
+        self.cfg.block_size = block_size;
     }
-    if (compression.prediction) |prediction| {
-        self.cfg.compression.prediction = prediction;
+    if (config.prediction) |prediction| {
+        self.cfg.prediction = prediction;
     }
-    if (compression.stereo_decorrelation) |stereo_decorrelation| {
-        if (
-            self.cfg.channels == 2 and stereo_decorrelation == true and
-            self.cfg.compression.stereo_decorrelation != stereo_decorrelation
-        ) self.state = .unalloc;
-        self.cfg.compression.stereo_decorrelation = stereo_decorrelation;
+    if (config.stereo_decorrelation) |stereo_decorrelation| {
+        self.cfg.stereo_decorrelation = stereo_decorrelation;
     }
-    if (compression.compute_waste_bits) |compute_waste_bits| {
-        self.cfg.compression.compute_waste_bits = compute_waste_bits;
+    if (config.compute_waste_bits) |compute_waste_bits| {
+        self.cfg.compute_waste_bits = compute_waste_bits;
     }
-    if (compression.do_md5) |do_md5| {
-        self.cfg.compression.do_md5 = do_md5;
+    if (config.do_md5) |do_md5| {
+        self.cfg.do_md5 = do_md5;
     }
-    if (compression.max_rice_order) |max_rice_order| {
-        self.cfg.compression.max_rice_order = max_rice_order;
+    if (config.max_rice_order) |max_rice_order| {
+        self.cfg.max_rice_order = max_rice_order;
     }
-    if (compression.max_rice_param) |max_rice_param| {
-        self.cfg.compression.max_rice_param = max_rice_param;
+    if (config.max_rice_param) |max_rice_param| {
+        self.cfg.max_rice_param = max_rice_param;
     }
 }
+/// Change encoder's compression setting to preset \
+///
+/// expect to call before encodeStart (or after encodeFinish)
+pub fn setConfigLevel(self: *Encoder, level: usize) (error {InvalidLevel} || StateError)!void {
+    if (self.state.init != false) return StateError.WrongState;
+    if (level >= Config.level.len) return error.InvalidLevel;
+    self.cfg = Config.level[level];
+}
 
-/// Encoder will reset internal states and counters for flac encoding
+/// Encoder will reset internal states and counters for flac encoding \
+///
+/// expect writer points to the start of the file
 pub fn encodeStart(
     self: *Encoder,
     writer: *Writer,
     seek_callback: ?SeekFn,
     callback_ctx: ?*anyopaque,
 ) (Allocator.Error || Writer.Error || StateError)!void {
-    if (self.state == .ok) return StateError.WrongState;
+    if (self.state.init != false) return StateError.WrongState;
 
-    if (self.state == .unalloc) try allocFrameCtx(self);
-    self.md5 = .init(.{});
-    self.frame_counter = 0;
-    self.samples_filled = 0;
+    if (needRealloc(self.fmt, self.cfg, self.alloc_stat)) {
+        try allocFrameCtx(&self.arena, &self.frame_ctx, &self.alloc_stat, self.fmt, self.cfg);
+    }
+    self.md5             = .init(.{});
+    self.frame_counter   = 0;
+    self.samples_filled  = 0;
     self.samples_written = 0;
-    self.frame_size_max = 0;
-    self.frame_size_min = std.math.maxInt(u24);
+    self.frame_size_max  = 0;
+    self.frame_size_min  = std.math.maxInt(u24);
 
-    self.writer = writer;
+    self.writer        = writer;
     self.seek_callback = seek_callback;
-    self.callback_ctx = callback_ctx;
+    self.callback_ctx  = callback_ctx;
 
-    self.state = .ok;
+    self.state.init    = true;
+    errdefer self.state.init = false;
 
     // Write Header anyways
-    try writeHeader(self, false, false);
+    try self.writeHeader(false, false);
     // Write VorbisComment
-    try writeVorbisComment(self.*, true);
+    try self.writeVorbisComment(true);
 }
 
 // TODO
@@ -311,40 +303,41 @@ pub fn processWav(
     buffer: []const u8,
     bytes_per_sample: u8
 ) (error { InvalidBuffer } || Writer.Error || StateError)!void {
-    if (self.state != .ok) return error.WrongState;
+    if (self.state.init != true) return error.WrongState;
 
     // Validate buffer length
-    if (buffer.len % (bytes_per_sample * self.cfg.channels) != 0) {
+    if (buffer.len % (bytes_per_sample * self.fmt.channels) != 0) {
         return error.InvalidBuffer;
     }
     // Filling samples, then start encoding when filled to block_size
-    var samples_left: usize = @divExact(buffer.len, (bytes_per_sample * self.cfg.channels));
+    var samples_left: usize = @divExact(buffer.len, (bytes_per_sample * self.fmt.channels));
     var buffer_start: usize = 0;
     while (samples_left != 0) {
-        const samples_take: usize = @min(samples_left, self.cfg.compression.block_size - self.samples_filled);
+        const samples_take: usize = @min(samples_left, self.cfg.block_size - self.samples_filled);
         // Fill samples
         pcm.samplesFromInterleaveRaw(
-            buffer[buffer_start..][0..samples_take * bytes_per_sample * self.cfg.channels],
+            buffer[buffer_start..][0..samples_take * bytes_per_sample * self.fmt.channels],
             &self.frame_ctx[0].samples,
             self.samples_filled,
             bytes_per_sample,
-            self.cfg.bit_depth,
-            self.cfg.channels,
+            self.fmt.bit_depth,
+            self.fmt.channels,
             @intCast(samples_take),
         );
         // Samples are filled, start encoding frame
-        if (self.cfg.compression.block_size == samples_take + self.samples_filled) {
+        if (self.cfg.block_size == samples_take + self.samples_filled) {
             const frame_size = try writeFrame(
                 self.frame_ctx[0],
+                self.fmt,
                 self.cfg,
                 self.writer,
                 self.frame_counter,
-                self.cfg.compression.block_size,
+                self.cfg.block_size,
             );
 
             self.frame_size_max = @max(frame_size, self.frame_size_max);
             self.frame_size_min = @min(frame_size, self.frame_size_min);
-            self.samples_written += self.cfg.compression.block_size;
+            self.samples_written += self.cfg.block_size;
 
             self.frame_counter += 1;
             self.samples_filled = 0;
@@ -353,19 +346,20 @@ pub fn processWav(
         }
 
         samples_left -= samples_take;
-        buffer_start += samples_take * bytes_per_sample * self.cfg.channels;
+        buffer_start += samples_take * bytes_per_sample * self.fmt.channels;
     }
     // Update Md5 (if nothing goes wrong)
-    if (self.cfg.compression.do_md5) self.md5.update(buffer);
+    if (self.cfg.do_md5) self.md5.update(buffer);
 }
 
 /// Finish the file, flush remaining samples, and write header (if stream seekable)
 ///
 /// Handles the final buffer flush
 pub fn encodeFinish(self: *Encoder) (Writer.Error || StateError)!void {
-    if (self.state != .ok) return error.WrongState;
+    if (self.state.init != true) return error.WrongState;
     const frame_size = try writeFrame(
         self.frame_ctx[0],
+        self.fmt,
         self.cfg,
         self.writer,
         self.frame_counter,
@@ -384,7 +378,7 @@ pub fn encodeFinish(self: *Encoder) (Writer.Error || StateError)!void {
     }
 
     try self.writer.flush();
-    self.state = .uninit;
+    self.state.init = false;
 }
 
 const MetadataType = enum(u7) {
@@ -411,8 +405,8 @@ fn writeHeader(self: *Encoder, stream_seekable: bool, last_metadata: bool) Write
     try self.writer.writeInt(u24, 34, .big);
     { // Write Streaminfo Metadata
         // block sizes
-        try self.writer.writeInt(u16, self.cfg.compression.block_size, .big); // min (16 bits)
-        try self.writer.writeInt(u16, self.cfg.compression.block_size, .big); // max (16 bits)
+        try self.writer.writeInt(u16, self.cfg.block_size, .big); // min (16 bits)
+        try self.writer.writeInt(u16, self.cfg.block_size, .big); // max (16 bits)
         // frame sizes
         if (stream_seekable) {
             try self.writer.writeInt(u24, self.frame_size_min, .big); // min (24 bits)
@@ -422,13 +416,13 @@ fn writeHeader(self: *Encoder, stream_seekable: bool, last_metadata: bool) Write
         }
 
         try self.writer.writeInt(u64, (
-            @as(u64, self.cfg.sample_rate) << 3 << 5 << 36 | // sample rate (20 bits)
-            @as(u64, self.cfg.channels - 1)     << 5 << 36 | // channels    ( 3 bits)
-            @as(u64, self.cfg.bit_depth - 1)         << 36 | // bit depth   ( 5 bits)
+            @as(u64, self.fmt.sample_rate) << 3 << 5 << 36 | // sample rate (20 bits)
+            @as(u64, self.fmt.channels - 1)     << 5 << 36 | // channels    ( 3 bits)
+            @as(u64, self.fmt.bit_depth - 1)         << 36 | // bit depth   ( 5 bits)
             @as(u64, self.samples_written)                   // samples cnt (36 bits)
         ), .big);                                            // sum = 64 bits
 
-        if (stream_seekable and self.cfg.compression.do_md5) {
+        if (stream_seekable and self.cfg.do_md5) {
             try self.writer.writeAll(&self.md5.finalResult()); // Md5 Checksum (128 bits)
         } else {
             try self.writer.splatByteAll(0, 16);
@@ -456,6 +450,7 @@ fn writeVorbisComment(self: Encoder, last_metadata: bool) Writer.Error!void {
 /// return bytes written for the frame
 fn writeFrame(
     ctx: FrameCtx,
+    fmt: Format,
     cfg: Config,
     writer: *Writer,
     frame_id: u36,
@@ -464,33 +459,33 @@ fn writeFrame(
     std.debug.assert(samples_cnt != 0);
     var fwriter: FrameWriter = .init(writer, ctx.fwriter_buf);
 
-    const subframe_type = processChannels(ctx, cfg, samples_cnt);
+    const subframe_type = processChannels(ctx, fmt, cfg, samples_cnt);
 
     { // Write header start
         const channels: Channel = switch (subframe_type) {
-            .indep => .indep(cfg.channels),
+            .indep => .indep(fmt.channels),
             .stereo_auto => |stereo| stereo.ch_type,
         };
-        fwriter.writeHeader(frame_id, cfg.bit_depth, channels, samples_cnt, cfg.sample_rate, true);
+        fwriter.writeHeader(frame_id, fmt.bit_depth, channels, samples_cnt, fmt.sample_rate, true);
     }
 
     // Write independent channels
     if (subframe_type == .indep) { // Indep Channels
-        for (0..cfg.channels) |ch| writeSubframe(&fwriter, subframe_type.indep[ch], cfg.bit_depth);
+        for (0..fmt.channels) |ch| writeSubframe(&fwriter, subframe_type.indep[ch], fmt.bit_depth);
     } else { // Stereo ever considering decorrelation
         const stereo_auto = subframe_type.stereo_auto;
         const ch_type = stereo_auto.ch_type; // l..r l.s. .ms. ..sr -> lmsr (sequence)
         if (ch_type == Channel.indep(2) or ch_type == .l_s) {
-            writeSubframe(&fwriter, stereo_auto.left , cfg.bit_depth);   // left
+            writeSubframe(&fwriter, stereo_auto.left , fmt.bit_depth);   // left
         }
         if (ch_type == .m_s) {
-            writeSubframe(&fwriter, stereo_auto.mid  , cfg.bit_depth);   // mid
+            writeSubframe(&fwriter, stereo_auto.mid  , fmt.bit_depth);   // mid
         }
         if (ch_type != Channel.indep(2)) {
-            writeSubframe(&fwriter, stereo_auto.side , cfg.bit_depth+1); // side
+            writeSubframe(&fwriter, stereo_auto.side , fmt.bit_depth+1); // side
         }
         if (ch_type == Channel.indep(2) or ch_type == .s_r) {
-            writeSubframe(&fwriter, stereo_auto.right, cfg.bit_depth);   // right
+            writeSubframe(&fwriter, stereo_auto.right, fmt.bit_depth);   // right
         }
     }
 
@@ -538,169 +533,165 @@ const SubframeType = union(enum) {
 /// Decide encoding of each channels, and ch_type for stereo audio
 fn processChannels(
     ctx: FrameCtx,
+    fmt: Format,
     cfg: Config,
     samples_cnt: u16,
 ) SubframeType {
-    blk: switch (cfg.channels) {
-        2 => {
-            if (cfg.compression.stereo_decorrelation == false) continue :blk 0;
+    if (fmt.channels == 2 and cfg.stereo_decorrelation) {
+        var result: SubframeType = .{ .stereo_auto = undefined };
+        var frame_size_l: u64 = undefined;
+        var frame_size_r: u64 = undefined;
+        var frame_size_m: u64 = undefined;
+        var frame_size_s: u64 = undefined;
 
-            var result: SubframeType = .{ .stereo_auto = undefined };
-            var frame_size_l: u64 = undefined;
-            var frame_size_r: u64 = undefined;
-            var frame_size_m: u64 = undefined;
-            var frame_size_s: u64 = undefined;
-
-            // Generate Mid and Side Channels
-            if (cfg.bit_depth == 32) {
-                for (
-                    ctx.samples[@backingInt(StereoChannel.left )][0..samples_cnt],
-                    ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt],
-                    ctx.samples[@backingInt(StereoChannel.mid  )][0..samples_cnt],
-                    ctx.samples64[0..samples_cnt], // Side
-                ) |left, right, *mid, *side| {
-                    mid.* = @intCast((@as(i64, left) + @as(i64, right)) >> 1);
-                    side.* = @as(i64, left) - @as(i64, right);
-                }
-            } else {
-                for (
-                    ctx.samples[@backingInt(StereoChannel.left )][0..samples_cnt],
-                    ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt],
-                    ctx.samples[@backingInt(StereoChannel.mid  )][0..samples_cnt],
-                    ctx.samples[@backingInt(StereoChannel.side )][0..samples_cnt],
-                ) |left, right, *mid, *side| {
-                    mid.* = (left + right) >> 1;
-                    side.* = left - right;
-                }
+        // Generate Mid and Side Channels
+        if (fmt.bit_depth == 32) {
+            for (
+                ctx.samples[@backingInt(StereoChannel.left )][0..samples_cnt],
+                ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt],
+                ctx.samples[@backingInt(StereoChannel.mid  )][0..samples_cnt],
+                ctx.samples64[0..samples_cnt], // Side
+            ) |left, right, *mid, *side| {
+                mid.* = @intCast((@as(i64, left) + @as(i64, right)) >> 1);
+                side.* = @as(i64, left) - @as(i64, right);
             }
+        } else {
+            for (
+                ctx.samples[@backingInt(StereoChannel.left )][0..samples_cnt],
+                ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt],
+                ctx.samples[@backingInt(StereoChannel.mid  )][0..samples_cnt],
+                ctx.samples[@backingInt(StereoChannel.side )][0..samples_cnt],
+            ) |left, right, *mid, *side| {
+                mid.* = (left + right) >> 1;
+                side.* = left - right;
+            }
+        }
 
-            // Evaulate each channels
-            { // Left
-                const samples = ctx.samples[@backingInt(StereoChannel.left)][0..samples_cnt];
-                const waste_bits = calcWasteBits(.normal, samples, samples, cfg.bit_depth);
-                frame_size_l, result.stereo_auto.left = chooseSubframeEncoding(
+        // Evaulate each channels
+        { // Left
+            const samples = ctx.samples[@backingInt(StereoChannel.left)][0..samples_cnt];
+            const waste_bits = calcWasteBits(.normal, samples, samples, fmt.bit_depth);
+            frame_size_l, result.stereo_auto.left = chooseSubframeEncoding(
+                .normal,
+                samples,
+                ctx.residuals[@backingInt(StereoChannel.left)][0..samples_cnt],
+                ctx.rice_sum_buf,
+                ctx.rice_max_buf,
+                &ctx.rice_params[@backingInt(StereoChannel.left)],
+                cfg.max_rice_order,
+                cfg.max_rice_param,
+                fmt.bit_depth,
+                waste_bits,
+            );
+        }
+        { // Right
+            const samples = ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt];
+            const waste_bits = calcWasteBits(.normal, samples, samples, fmt.bit_depth);
+            frame_size_r, result.stereo_auto.right = chooseSubframeEncoding(
+                .normal,
+                samples,
+                ctx.residuals[@backingInt(StereoChannel.right)][0..samples_cnt],
+                ctx.rice_sum_buf,
+                ctx.rice_max_buf,
+                &ctx.rice_params[@backingInt(StereoChannel.right)],
+                cfg.max_rice_order,
+                cfg.max_rice_param,
+                fmt.bit_depth,
+                waste_bits,
+            );
+        }
+        { // Mid
+            const samples = ctx.samples[@backingInt(StereoChannel.mid)][0..samples_cnt];
+            const waste_bits = calcWasteBits(.normal, samples, samples, fmt.bit_depth);
+            frame_size_m, result.stereo_auto.mid = chooseSubframeEncoding(
+                .normal,
+                samples,
+                ctx.residuals[@backingInt(StereoChannel.mid)][0..samples_cnt],
+                ctx.rice_sum_buf,
+                ctx.rice_max_buf,
+                &ctx.rice_params[@backingInt(StereoChannel.mid)],
+                cfg.max_rice_order,
+                cfg.max_rice_param,
+                fmt.bit_depth,
+                waste_bits,
+            );
+        }
+        { // Side
+            const channel_side = @backingInt(StereoChannel.side);
+            const waste_bits = switch (fmt.bit_depth) {
+                32 => calcWasteBits(
+                    .wide,
+                    ctx.samples64[0..samples_cnt],
+                    ctx.samples[channel_side][0..samples_cnt],
+                    fmt.bit_depth + 1,
+                ),
+                else => calcWasteBits(
                     .normal,
-                    samples,
-                    ctx.residuals[@backingInt(StereoChannel.left)][0..samples_cnt],
-                    ctx.rice_sum_buf,
-                    ctx.rice_max_buf,
-                    &ctx.rice_params[@backingInt(StereoChannel.left)],
-                    cfg.compression.max_rice_order,
-                    cfg.compression.max_rice_param,
-                    cfg.bit_depth,
-                    waste_bits,
-                );
-            }
-            { // Right
-                const samples = ctx.samples[@backingInt(StereoChannel.right)][0..samples_cnt];
-                const waste_bits = calcWasteBits(.normal, samples, samples, cfg.bit_depth);
-                frame_size_r, result.stereo_auto.right = chooseSubframeEncoding(
-                    .normal,
-                    samples,
-                    ctx.residuals[@backingInt(StereoChannel.right)][0..samples_cnt],
-                    ctx.rice_sum_buf,
-                    ctx.rice_max_buf,
-                    &ctx.rice_params[@backingInt(StereoChannel.right)],
-                    cfg.compression.max_rice_order,
-                    cfg.compression.max_rice_param,
-                    cfg.bit_depth,
-                    waste_bits,
-                );
-            }
-            { // Mid
-                const samples = ctx.samples[@backingInt(StereoChannel.mid)][0..samples_cnt];
-                const waste_bits = calcWasteBits(.normal, samples, samples, cfg.bit_depth);
-                frame_size_m, result.stereo_auto.mid = chooseSubframeEncoding(
-                    .normal,
-                    samples,
-                    ctx.residuals[@backingInt(StereoChannel.mid)][0..samples_cnt],
-                    ctx.rice_sum_buf,
-                    ctx.rice_max_buf,
-                    &ctx.rice_params[@backingInt(StereoChannel.mid)],
-                    cfg.compression.max_rice_order,
-                    cfg.compression.max_rice_param,
-                    cfg.bit_depth,
-                    waste_bits,
-                );
-            }
-            { // Side
-                const channel_side = @backingInt(StereoChannel.side);
-                const waste_bits = switch (cfg.bit_depth) {
-                    32 => calcWasteBits(
-                        .wide,
-                        ctx.samples64[0..samples_cnt],
-                        ctx.samples[channel_side][0..samples_cnt],
-                        cfg.bit_depth + 1,
-                    ),
-                    else => calcWasteBits(
-                        .normal,
-                        ctx.samples[channel_side][0..samples_cnt],
-                        ctx.samples[channel_side][0..samples_cnt],
-                        cfg.bit_depth + 1,
-                    ),
-                };
-                frame_size_s, result.stereo_auto.side =
-                    if (cfg.bit_depth == 32 and waste_bits == 0) chooseSubframeEncoding(
-                        .wide,
-                        ctx.samples64[0..samples_cnt],
-                        ctx.residuals[channel_side][0..samples_cnt],
-                        ctx.rice_sum_buf,
-                        ctx.rice_max_buf,
-                        &ctx.rice_params[channel_side],
-                        cfg.compression.max_rice_order,
-                        cfg.compression.max_rice_param,
-                        cfg.bit_depth + 1,
-                        0,
-                    )
-                    else chooseSubframeEncoding(
-                        .normal,
-                        ctx.samples[channel_side][0..samples_cnt],
-                        ctx.residuals[channel_side][0..samples_cnt],
-                        ctx.rice_sum_buf,
-                        ctx.rice_max_buf,
-                        &ctx.rice_params[channel_side],
-                        cfg.compression.max_rice_order,
-                        cfg.compression.max_rice_param,
-                        cfg.bit_depth + 1,
-                        waste_bits,
-                    );
-            }
-
-            // Choose stereo decorrelation format
-            const sum: [4]u64 = .{ // match the order as ChType
-                frame_size_l + frame_size_r, // left right
-                frame_size_l + frame_size_s, // left side
-                frame_size_s + frame_size_r, // side right
-                frame_size_m + frame_size_s, // mid  side
+                    ctx.samples[channel_side][0..samples_cnt],
+                    ctx.samples[channel_side][0..samples_cnt],
+                    fmt.bit_depth + 1,
+                ),
             };
-            result.stereo_auto.ch_type = switch (std.mem.indexOfMin(u64, &sum)) {
-                0 => .indep(2),
-                1...3 => |int| @enumFromInt(int + 7),
-                else => unreachable,
-            };
-            return result;
-        },
-        else => {
-            var result: SubframeType = .{ .indep = undefined };
-            for (0..cfg.channels) |ch| {
-                const samples = ctx.samples[ch][0..samples_cnt];
-                const residuals = ctx.residuals[ch][0..samples_cnt];
-                const waste_bits = calcWasteBits(.normal, samples, samples, cfg.bit_depth);
-                _, result.indep[ch] = chooseSubframeEncoding(
-                    .normal,
-                    samples,
-                    residuals,
+            frame_size_s, result.stereo_auto.side =
+                if (fmt.bit_depth == 32 and waste_bits == 0) chooseSubframeEncoding(
+                    .wide,
+                    ctx.samples64[0..samples_cnt],
+                    ctx.residuals[channel_side][0..samples_cnt],
                     ctx.rice_sum_buf,
                     ctx.rice_max_buf,
-                    &ctx.rice_params[ch],
-                    cfg.compression.max_rice_order,
-                    cfg.compression.max_rice_param,
-                    cfg.bit_depth,
+                    &ctx.rice_params[channel_side],
+                    cfg.max_rice_order,
+                    cfg.max_rice_param,
+                    fmt.bit_depth + 1,
+                    0,
+                )
+                else chooseSubframeEncoding(
+                    .normal,
+                    ctx.samples[channel_side][0..samples_cnt],
+                    ctx.residuals[channel_side][0..samples_cnt],
+                    ctx.rice_sum_buf,
+                    ctx.rice_max_buf,
+                    &ctx.rice_params[channel_side],
+                    cfg.max_rice_order,
+                    cfg.max_rice_param,
+                    fmt.bit_depth + 1,
                     waste_bits,
                 );
-            }
-            return result;
-        },
+        }
+
+        // Choose stereo decorrelation format
+        const sum: [4]u64 = .{ // match the order as ChType
+            frame_size_l + frame_size_r, // left right
+            frame_size_l + frame_size_s, // left side
+            frame_size_s + frame_size_r, // side right
+            frame_size_m + frame_size_s, // mid  side
+        };
+        result.stereo_auto.ch_type = switch (std.mem.indexOfMin(u64, &sum)) {
+            0 => .indep(2),
+            1...3 => |int| @enumFromInt(int + 7),
+            else => unreachable,
+        };
+        return result;
+    } else {
+        var result: SubframeType = .{ .indep = undefined };
+        for (0..fmt.channels) |ch| {
+            const samples = ctx.samples[ch][0..samples_cnt];
+            const residuals = ctx.residuals[ch][0..samples_cnt];
+            const waste_bits = calcWasteBits(.normal, samples, samples, fmt.bit_depth);
+            _, result.indep[ch] = chooseSubframeEncoding(
+                .normal,
+                samples,
+                residuals,
+                ctx.rice_sum_buf,
+                ctx.rice_max_buf,
+                &ctx.rice_params[ch],
+                cfg.max_rice_order,
+                cfg.max_rice_param,
+                fmt.bit_depth,
+                waste_bits,
+            );
+        }
+        return result;
     }
 }
 
@@ -822,57 +813,65 @@ fn chooseSubframeEncoding(
     return .{ bit_size, subframe_type };
 }
 
+/// Check if the encoder need to reallocate its buffers
+fn needRealloc(fmt: Format, cfg: Config, alloc_stat: AllocStatus) bool {
+    if (fmt.channels == 2 and cfg.stereo_decorrelation and
+        fmt.bit_depth == 32 and !alloc_stat.has_wide) return true;
+    if (cfg.block_size > alloc_stat.block_size)       return true;
+    if ((fmt.channels == 2 and cfg.stereo_decorrelation and alloc_stat.channels < 4) or
+        (fmt.channels > alloc_stat.channels))         return true;
+    return false;
+}
+
 /// Allocate one time allocated buffers used internally conditionally
-fn allocFrameCtx(self: *Encoder) Allocator.Error!void {
-    _ = self.arena.reset(.free_all);
-    const arena = self.arena.allocator();
-    errdefer _ = self.arena.reset(.free_all);
+fn allocFrameCtx(
+    arena: *ArenaAllocator, ctx: []FrameCtx, alloc_stat: *AllocStatus, fmt: Format, cfg: Config
+) Allocator.Error!void {
+    _ = arena.reset(.free_all);
+    const alloc = arena.allocator();
+    errdefer {
+        alloc_stat.* = .{};
+        _ = arena.reset(.free_all);
+    }
 
     // increase block_size to the multiple of vector length
-    const block_len32 = @as(usize, @divCeil(self.cfg.compression.block_size, simd.LEN32)) * simd.LEN32;
-    const block_len64 = @as(usize, @divCeil(self.cfg.compression.block_size, simd.LEN64)) * simd.LEN64;
-    const buf_count32 = switch (self.cfg.compression.stereo_decorrelation and self.cfg.channels == 2) {
-        true => @max(self.cfg.channels, 4),
-        else => self.cfg.channels,
+    const alloc_32 = @as(usize, @divCeil(cfg.block_size, simd.LEN32)) * simd.LEN32;
+    const alloc_64 = @as(usize, @divCeil(cfg.block_size, simd.LEN64)) * simd.LEN64;
+    const alloc_ch = switch (cfg.stereo_decorrelation and fmt.channels == 2) {
+        true => @max(fmt.channels, 4),
+        else => fmt.channels,
     };
 
 
-    for (&self.frame_ctx) |*ctx| {
+    for (ctx) |*c| {
         // frame writer buffer (allocate large enough so no checks during encoding)
-        ctx.fwriter_buf = try arena.alloc(u64, @divCeil(maxFrameBytes(
-            self.cfg.bit_depth,
-            self.cfg.channels,
-            self.cfg.compression.block_size,
-            self.cfg.compression.stereo_decorrelation,
-        ), 8));
+        c.fwriter_buf = try alloc.alloc(u64, @divCeil(
+            maxFrameBytes(fmt.bit_depth, fmt.channels, cfg.block_size, cfg.stereo_decorrelation,), 8
+        ));
 
-        ctx.rice_sum_buf = try arena.create(@TypeOf(ctx.rice_sum_buf.*));
-        ctx.rice_max_buf = try arena.create(@TypeOf(ctx.rice_max_buf.*));
-        ctx.rice_params =
-            (try arena.alloc(@typeInfo(@TypeOf(ctx.rice_params)).pointer.child, buf_count32)).ptr;
+        c.rice_sum_buf = try alloc.create(@TypeOf(c.rice_sum_buf.*));
+        c.rice_max_buf = try alloc.create(@TypeOf(c.rice_max_buf.*));
+        c.rice_params  = (try alloc.alloc(@typeInfo(@TypeOf(c.rice_params)).pointer.child, alloc_ch)).ptr;
 
         // 32 bits raw samples buffers
-        const sample_buf_len = block_len32 * buf_count32;
-        const sample_buf = try arena.alignedAlloc(i32, simd.ALIGNMENT32, sample_buf_len);
-        for (0..buf_count32) |i| {
-            ctx.samples[i] = @alignCast(sample_buf[block_len32 * i..].ptr);
-        }
+        const s_buf = try alloc.alignedAlloc(i32, simd.ALIGNMENT32, alloc_32 * alloc_ch);
+        for (0..alloc_ch) |i| c.samples[i]   = @alignCast(s_buf[alloc_32 * i..].ptr);
 
         // 32 bits residuals buffers
-        const res_buf_len = block_len32 * buf_count32;
-        const res_buf = try arena.alignedAlloc(i32, simd.ALIGNMENT32, res_buf_len);
-        for (0..buf_count32) |i| {
-            ctx.residuals[i] = @alignCast(res_buf[block_len32 * i ..].ptr);
-        }
+        const r_buf = try alloc.alignedAlloc(i32, simd.ALIGNMENT32, alloc_32 * alloc_ch);
+        for (0..alloc_ch) |i| c.residuals[i] = @alignCast(r_buf[alloc_32 * i..].ptr);
 
         // 64 bits side samples buffer
-        if (self.cfg.bit_depth == 32) {
-            if (self.cfg.compression.stereo_decorrelation == true and self.cfg.channels != 1) {
-                const wsample_buf_len = block_len64;
-                ctx.samples64 = (try arena.alignedAlloc(i64, simd.ALIGNMENT64, wsample_buf_len)).ptr;
-            }
+        if (fmt.bit_depth == 32 and fmt.channels == 2 and cfg.stereo_decorrelation) {
+            c.samples64 = (try alloc.alignedAlloc(i64, simd.ALIGNMENT64, alloc_64)).ptr;
         }
     }
+
+    alloc_stat.* = .{
+        .has_wide   = fmt.bit_depth == 32 and fmt.channels == 2 and cfg.stereo_decorrelation,
+        .block_size = @min(alloc_32, alloc_64, 65535),
+        .channels   = alloc_ch,
+    };
 }
 
 /// Calculate guarenteed enough frame_writer buffer size for the encoder setting

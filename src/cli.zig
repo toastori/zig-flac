@@ -2,6 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const option = @import("option");
 
+const flac = @import("flac");
+
 const args = @import("cli/args.zig");
 const encode = @import("cli/encode.zig");
 
@@ -20,8 +22,23 @@ pub fn main(init: std.process.Init) !void {
 
     var diag: []const u8 = "this text should not be printed";
 
+    var flac_enc: flac.Encoder = .init(gpa, config.comp_level);
+    defer flac_enc.deinit();
+
+    flac_enc.setConfig(.{
+        .block_size = config.blocksize,
+        .prediction = if (config.pred_order_max) |pred| @fromBackingInt(pred) else null,
+        .stereo_decorrelation = config.mid_side,
+        .compute_waste_bits = config.waste_bits,
+        .max_rice_order = config.rice_part_order_max,
+        .max_rice_param = config.rice_parm_order_max,
+    }) catch |e| switch (e) {
+        error.WrongState => @panic("wrong encoder state at encodeStart()"),
+        error.InvalidBlockSize => @panic("cli uncatched blocksize error"),
+    };
+
     for (config.input_files.items) |input| {
-        encode.main(gpa, io, input, config, &diag) catch |e| switch(e) {
+        encode.main(gpa, io, &flac_enc, input, config, &diag) catch |e| switch(e) {
             error.InputError, error.OutputError =>
                 try stderr.print("{s}: {s}\n", .{ input, diag }),
             error.OutputExistError =>

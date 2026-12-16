@@ -88,7 +88,7 @@ fn encode(
         const read_sample = wav_buf[0..read_amount * channels * bytes_per_sample];
         try reader.readSliceAll(read_sample);
 
-        try flac_enc.processWav(read_sample, bytes_per_sample);
+        try flac_enc.processPcm(read_sample);
     }
 }
 

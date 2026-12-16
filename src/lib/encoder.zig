@@ -291,19 +291,22 @@ pub fn processInterleaved(self: *Encoder, buffer: []const i32) void {
     @panic("TODO: processInterleaved");
 }
 
-/// Fill samples from WAV style interleaved samples, in raw bytes
+/// Fill samples from WAV style interleaved samples, in raw bytes \
+/// expects samples are aligned to bytes rounded up from their bit_depth by 8: \
+/// 1 byte for 1~8bits, 2 bytes for 9~16bits, 3 bytes for 17~24bits, 4 bytes for 25~32 bits
 ///
 /// Require `buffer` to be samples aligned
 /// (`buffer.len = channels * samples_count * bytes_per_sample`) \
 /// otherwise return `error.InvalidBuffer`
 ///
 /// `samples_count` does not need to matches block size
-pub fn processWav(
+pub fn processPcm(
     self: *Encoder,
     buffer: []const u8,
-    bytes_per_sample: u8
 ) (error { InvalidBuffer } || Writer.Error || StateError)!void {
     if (self.state.init != true) return error.WrongState;
+
+    const bytes_per_sample = @divCeil(self.fmt.bit_depth, 8);
 
     // Validate buffer length
     if (buffer.len % (bytes_per_sample * self.fmt.channels) != 0) {
